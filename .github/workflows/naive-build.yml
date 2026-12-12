@@ -17,6 +17,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The other jobs run test/ only, after building Chromium; nothing ran the
+  # unit tests of this module or of pool/. They need no native library: under
+  # with_purego nothing is loaded until an engine is made.
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ^1.25
+      - name: Test
+        run: go test -race -tags with_purego . ./pool/
   linux:
     runs-on: ubuntu-24.04
     strategy:
@@ -49,12 +61,33 @@ jobs:
             naiveproxy/src/chrome/build/pgo_profiles
             naiveproxy/src/out/sysroot-build
           key: toolchain-linux-${{ matrix.arch }}-${{ steps.chromium.outputs.version }}-${{ hashFiles('naiveproxy/src/get-clang.sh', 'naiveproxy/src/get-sysroot.sh', 'naiveproxy/src/get-openwrt.sh', 'naiveproxy/src/DEPS', 'naiveproxy/src/tools/clang/scripts/update.py', 'naiveproxy/src/build/linux/sysroot_scripts/sysroot_creator.py', 'naiveproxy/src/build/linux/sysroot_scripts/reversion_glibc.py', 'naiveproxy/src/build/linux/sysroot_scripts/generated_package_lists/**', 'cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}
+      - name: Patch naiveproxy and SPDY limits
+        run: |
+          set -e
+          FILE="naiveproxy/src/net/socket/tcp_socket_posix.cc"
+          sed -i '/PLOG(ERROR) << "Failed to set TCP_KEEPIDLE on fd: "/d' "$FILE"
+
+          echo "Patched TCP_KEEPIDLE log:"
+          grep -n "TCP_KEEPIDLE" "$FILE"
+
+          # h2 receive-window credit. Chromium returns a WINDOW_UPDATE only once
+          # half the window has been consumed, or when 5s have passed since the
+          # last one. A bulk stream feeding a slow consumer therefore parks the
+          # whole session for seconds, and a small stream opened on it waits
+          # that long for its first DATA frame even though its HEADERS got
+          # through. 100ms bounds that wait; the half-window rule still covers
+          # fast downloads, so this only adds frames where the consumer is slow.
+          SPDY="naiveproxy/src/net/spdy/spdy_session.h"
+          sed -i '/kDefaultTimeToBufferSmallWindowUpdates =/{n;s/base::Seconds(5)/base::Milliseconds(100)/}' "$SPDY"
+          grep -n -A1 "kDefaultTimeToBufferSmallWindowUpdates =" "$SPDY" | grep -q "Milliseconds(100)" || { echo "window-update patch did not apply"; exit 1; }
+          echo "Patched small window-update buffering:"
+          grep -n -A1 "kDefaultTimeToBufferSmallWindowUpdates =" "$SPDY"
       - name: Cache build artifacts
         id: build-cache
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-linux-${{ matrix.arch }}
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go', 'patches/naiveproxy/**', '.github/workflows/naive-build.yml') }}-linux-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -166,7 +199,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-${{ matrix.name }}
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go', 'patches/naiveproxy/**') }}-${{ matrix.name }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -232,11 +265,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-windows-${{ matrix.arch }}
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go', 'patches/naiveproxy/**') }}-windows-${{ matrix.arch }}
       - name: Install tools
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: |
-          choco install ninja -y
+          # get-clang.sh unpacks gn with unzip, which the windows-2022 image no
+          # longer carries (it last ran there on 2026-11-26; upstream's later
+          # runs hit the build cache and skip it).
+          choco install ninja unzip -y
       - name: Install sccache
         if: steps.build-cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -329,7 +365,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-android-${{ matrix.arch }}
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go', 'patches/naiveproxy/**') }}-android-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -406,7 +442,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: naiveproxy/src/out
-          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go') }}-linux-musl-${{ matrix.arch }}
+          key: naive-build-${{ steps.naive.outputs.commit }}-${{ hashFiles('cmd/build-naive/cmd_build.go', 'cmd/build-naive/cmd.go', 'patches/naiveproxy/**') }}-linux-musl-${{ matrix.arch }}
       - name: Cache ccache files
         if: steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
